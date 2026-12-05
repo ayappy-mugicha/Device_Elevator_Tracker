@@ -4,6 +4,7 @@ import time
 import mqtt_pub
 import config
 import people_counter
+import send_filter
 from datetime import datetime
 from ultralytics import YOLO
 
@@ -47,8 +48,20 @@ def main():
         "（空のかごで起動してください）"
     )
 
-    client=mqtt_pub.connect_mqtt_publisher()
-    time.sleep(2)
+    settings = config.settings
+    publisher = mqtt_pub.StatusPublisher(
+        None,
+        settings.MQTT_TOPIC,
+        settings.DEVICE_ID,
+        heartbeat_seconds=settings.HEARTBEAT_SECONDS,
+    )
+    # つながるたびに全状態を送り直す。ブローカーに届かなくても落ちずに再試行する。
+    publisher.client = mqtt_pub.connect_mqtt_publisher(settings, on_reconnect=publisher.mark_resend)
+    state_filter = send_filter.StateFilter(
+        floor_confirm_frames=settings.FLOOR_CONFIRM_FRAMES,
+        direction_confirm_frames=settings.DIRECTION_CONFIRM_FRAMES,
+        occupancy_hold_seconds=settings.OCCUPANCY_HOLD_SECONDS,
+    )
 
 
     # ログの見出しを表示
@@ -125,17 +138,16 @@ def main():
         )
         print(f"{now_str} | {count_text} | {elevator_floor} | {direction} | {max_conf:.2f}")
 
-        observed_at = int(time.time())
-        mqtt_pub.publish_elevator_status(
-            client,
-            config.settings.MQTT_TOPIC,
-            config.settings.DEVICE_ID,
-            elevator_floor,
+        # 毎フレームは送らない。確定した状態が変わったときと、60 秒ごとのハートビートだけ送る。
+        # 矢印が無いフレームは停止として扱う（F-12）。
+        now_ts = time.time()
+        state = state_filter.update(
+            int(elevator_floor),
+            mqtt_pub._direction_to_byte(direction),
             people_count,
-            direction,
-            observed_at=observed_at,
+            now_ts,
         )
-        #client, topic, elevator_id,current_floor,occupancy,direction
+        publisher.publish(state, now=now_ts)
 
         # 表示用のテキストを合成（例: "9 up"）
         # display_floor = f"{elevator_floor} ".strip()
@@ -159,6 +171,8 @@ def main():
     #         break
 
     # 後片付け
+    publisher.client.loop_stop()
+    publisher.client.disconnect()
     cap.release()
     cv2.destroyAllWindows()
     print("\n--- 👋 システムを終了しました ---")
